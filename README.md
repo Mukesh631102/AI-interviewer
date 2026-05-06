@@ -2,7 +2,6 @@
 
 An intelligent, voice-enabled AI interviewer that helps candidates practice for job interviews. Powered by **Flask**, **Socket.io**, and **Groq (Llama 3.3)**, this application simulates a real-world HR interview experience with real-time feedback and performance analysis.
 
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.8%2B-brightgreen.svg)
 ![Flask](https://img.shields.io/badge/framework-Flask-orange.svg)
 
