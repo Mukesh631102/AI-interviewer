@@ -2,21 +2,26 @@ import os
 import json
 from flask import Flask, render_template, request
 from flask_socketio import SocketIO, emit
-from groq import Groq
 from dotenv import load_dotenv
+
+from utils.ai_agent import InterviewAgent
+from utils.evaluator import InterviewEvaluator
+from utils.audio_processor import AudioProcessor
 
 # Load environment variables
 load_dotenv()
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.getenv('FLASK_SECRET', 'secret_key_123')
-socketio = SocketIO(app, cors_allowed_origins="*")
+app.config['SECRET_KEY'] = os.getenv('FLASK_SECRET', 'open-source-ai-interviewer-secret-key')
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode=None)
 
-# Initialize Groq Client
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+# Initialize AI Agent and Evaluator
+agent = InterviewAgent()
+evaluator = InterviewEvaluator()
+audio_proc = AudioProcessor()
 
 # In-memory storage for session history
-# In a production app, use Redis or a Database
+# In production, consider Redis or a database backend
 chat_histories = {}
 
 # --- ROUTES ---
@@ -42,40 +47,26 @@ def report():
 @socketio.on('user_answer')
 def handle_answer(data):
     role = data.get('role', 'Software Engineer')
-    user_text = data.get('text', '')
+    raw_text = data.get('text', '')
+    user_text = audio_proc.clean_transcript(raw_text)
     session_id = request.sid
+
+    if not user_text:
+        return
 
     # Initialize history if new session
     if session_id not in chat_histories:
-        chat_histories[session_id] = [
-            {"role": "system", "content": (
-                f"You are a professional HR Manager interviewing a candidate for a {role} position. "
-                "Ask one challenging question at a time. Keep responses under 50 words. "
-                "Be realistic and professional."
-            )}
-        ]
+        chat_histories[session_id] = []
     
     # Append user answer
     chat_histories[session_id].append({"role": "user", "content": user_text})
 
-    try:
-        # Get AI HR Response using Llama 3.3
-        completion = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=chat_histories[session_id],
-            temperature=0.7,
-            max_tokens=150
-        )
-        
-        ai_response = completion.choices[0].message.content
-        chat_histories[session_id].append({"role": "assistant", "content": ai_response})
-        
-        # Send voice-ready text back to frontend
-        emit('hr_question', {'text': ai_response})
-        
-    except Exception as e:
-        print(f"Error calling Groq: {e}")
-        emit('hr_question', {'text': "I'm sorry, I'm having trouble connecting. Could you repeat that?"})
+    # Get AI HR Response
+    ai_response = agent.get_response(chat_histories[session_id], role=role)
+    chat_histories[session_id].append({"role": "assistant", "content": ai_response})
+    
+    # Send voice-ready text back to frontend
+    emit('hr_question', {'text': ai_response})
 
 @socketio.on('generate_report')
 def handle_report(data):
@@ -84,34 +75,24 @@ def handle_report(data):
     history = chat_histories.get(session_id, [])
     
     if not history:
-        emit('final_report', json.dumps({"feedback": "No interview data found."}))
+        fallback = json.dumps({
+            "technical_score": 0,
+            "soft_skills_score": 0,
+            "feedback": "No interview transcript recorded. Please complete at least one question.",
+            "areas_to_improve": ["Ensure mic permissions are granted", "Speak clearly into microphone", "Attempt multiple questions"]
+        })
+        emit('final_report', fallback)
         return
 
-    # Prompt for evaluation
-    evaluation_prompt = (
-        f"Analyze this interview for a {role} position. "
-        "Provide a JSON object with: 'technical_score' (1-10), 'soft_skills_score' (1-10), "
-        "'feedback' (a 2-sentence summary), and 'areas_to_improve' (list of 3 strings). "
-        f"Transcript: {history}"
-    )
-
-    try:
-        report_completion = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": evaluation_prompt}],
-            response_format={"type": "json_object"}
-        )
-        
-        # Send the JSON string to the frontend
-        emit('final_report', report_completion.choices[0].message.content)
-        
-        # Clean up memory
-        del chat_histories[session_id]
-        
-    except Exception as e:
-        print(f"Evaluation Error: {e}")
-        emit('final_report', json.dumps({"feedback": "Error generating report."}))
+    report_json_str = evaluator.generate_report(history, role=role)
+    
+    # Clean up session memory
+    chat_histories.pop(session_id, None)
+    
+    # Send the JSON string to the frontend
+    emit('final_report', report_json_str)
 
 if __name__ == '__main__':
-    # Use eventlet or gevent for better WebSocket performance in production
-    socketio.run(app, debug=True, port=5000)
+    port = int(os.getenv('PORT', 5000))
+    debug = os.getenv('FLASK_DEBUG', 'True').lower() in ('true', '1', 't')
+    socketio.run(app, debug=debug, port=port)
